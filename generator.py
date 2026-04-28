@@ -1,65 +1,300 @@
-import random
+from vertexai.preview.generative_models import GenerativeModel
+import vertexai
+import json
 
-def generate_dummy_data(schema, order, num_rows=5):
-    data = {}
+vertexai.init(project="gd-gcp-gridu-genai", location="us-central1")
 
-    for table in order:
-        table_data = []
-        columns = schema[table]
+model = GenerativeModel("gemini-2.0-flash")
 
-        for i in range(1, num_rows + 1):
-            row = {}
+def detect_derived_fields_with_llm(table_name, schema, existing_data):
+    import json
 
-            for col_name, col_info in columns.items():
-                col_type = col_info["type"]
-                fk = col_info["foreign_key"]
+    columns = list(schema[table_name].keys())
 
-                # PRIMARY KEY
-                
-                if col_info["primary_key"]:
-                    row[col_name] = i
-                elif col_name == "rating":
-                    row[col_name] = random.randint(1, 5)
-                elif col_name == "quantity":
-                    row[col_name] = random.randint(1, 5)
-                # FOREIGN KEY
-                elif fk:
-                    ref_table = fk["table"]
-                    ref_data = data[ref_table]
-                    row[col_name] = random.choice(ref_data)[fk["column"]]
+    fk_info = []
+    for col, info in schema[table_name].items():
+        if info["foreign_key"]:
+            fk_info.append(
+                f"{col} -> {info['foreign_key']['table']}.{info['foreign_key']['column']}"
+            )
 
-                # TYPE HANDLING
-                elif "int" in col_type:
-                    row[col_name] = random.randint(1, 100)
+    prompt = f"""
+Analyze this SQL table.
 
-                elif "varchar" in col_type or "text" in col_type:
-                    row[col_name] = f"{col_name}_{i}"
+Table: {table_name}
 
-                elif "decimal" in col_type:
-                    row[col_name] = round(random.uniform(10, 100), 2)
+Columns:
+{columns}
 
-                elif "enum" in col_type:
-                    values = [v.strip() for v in col_type[col_type.find("(")+1 : col_type.find(")")].replace("'", "").split(",")]
-                    row[col_name] = random.choice(values)
+Foreign Keys:
+{fk_info}
 
-                elif "date" in col_type:
-                    row[col_name] = f"2024-01-{random.randint(1,28):02d}"
+Task:
+Identify derived (computed) columns.
 
-                elif "boolean" in col_type:
-                    row[col_name] = random.choice([True, False])
-                
+Return ONLY JSON list like:
+
+[
+  {{
+    "target": "subtotal",
+    "operation": "multiply",
+    "operands": ["price", "quantity"],
+    "source": {{
+      "price": "menu"
+    }}
+  }}
+]
+
+Rules:
+- Only include if clearly derived
+- Use operations: multiply, add, subtract, divide
+- Return [] if none
+- No explanation
+"""
+
+    response = model.generate_content(prompt)
+    text = response.text.strip()
+
+    if "```" in text:
+        text = text.split("```")[1]
+
+    if text.startswith("json"):
+        text = text[4:].strip()
+
+    start = text.find("[")
+    end = text.rfind("]") + 1
+    text = text[start:end]
+
+    try:
+        return json.loads(text)
+    except:
+        print("⚠️ Failed parsing derived rules")
+        print(text)
+        return []
+    
+
+def apply_derived_fields(table, rules, data, schema):
+
+    for rule in rules:
+        target = rule["target"]
+        op = rule["operation"]
+        operands = rule["operands"]
+        source = rule.get("source", {})
+
+        for row in data[table]:
+            values = []
+
+            for operand in operands:
+
+                # From another table (e.g., price from menu)
+                if operand in source:
+                    ref_table = source[operand]
+                    # ❌ skip if same table
+                    if ref_table == table:
+                        continue
+
+                    # ❌ skip if no FK relationship exists
+                    fk_exists = any(
+                        info["foreign_key"] and info["foreign_key"]["table"] == ref_table
+                        for info in schema[table].values()
+                    )
+
+                    if not fk_exists:
+                        continue
+                    # find FK column pointing to that table
+                    fk_col = None
+                    for col, info in schema[table].items():
+                        if info["foreign_key"] and info["foreign_key"]["table"] == ref_table:
+                            fk_col = col
+                            break
+
+                    if fk_col is None:
+                        print(f"⚠️ No FK found from {table} → {ref_table}")
+                        continue  # skip this rule safely
+
+                    ref_id = row.get(fk_col)
+
+                    if ref_id is None:
+                        continue
+
+                    ref_row = next(
+                        (r for r in data[ref_table]
+                        if r.get(list(schema[ref_table].keys())[0]) == ref_id),
+                        None
+                    )
+
+                    if ref_row is None:
+                        continue
+
+                    values.append(ref_row[operand])
+
                 else:
-                    row[col_name] = None
+                    if operand == target:
+                        continue  # skip self-reference
 
-            table_data.append(row)
-            # Handle start_date + termination_date pair
-            if "join_date" in row and "termination_date" in row:
-                start = random.randint(1, 20)
-                end = random.randint(start, 28)
+                    if operand not in row:
+                        continue  # skip missing columns
 
-                row["join_date"] = f"2024-01-{start:02d}"
-                row["termination_date"] = f"2024-01-{end:02d}"
+                    val = row.get(operand)
 
-        data[table] = table_data
+                    try:
+                        val = float(val)
+                    except:
+                        continue
+
+                    values.append(val)
+
+            # convert + validate values
+            clean_values = []
+            if len(values) < 2:
+                continue
+            for v in values:
+                try:
+                    v = float(v)
+                except:
+                    continue
+                clean_values.append(v)
+
+            # skip if invalid
+            if len(clean_values) != len(values):
+                continue
+            # Apply operation
+            if op == "multiply":
+                result = 1
+                for v in values:
+                    result *= v
+
+            elif op == "add":
+                result = sum(values)
+
+            elif op == "subtract":
+                result = values[0] - values[1]
+
+            elif op == "divide":
+                result = values[0] / values[1]
+
+            else:
+                continue
+
+            row[target] = round(result, 2)
+
+
+def generate_table_with_llm(table_name, schema, existing_data, num_rows=5):
+    
+
+    columns = schema[table_name]
+
+    col_desc = []
+    for col, info in columns.items():
+        if not info["primary_key"]:
+            col_desc.append(f"{col} ({info['type']})")
+
+    fk_constraints = []
+    for col, info in columns.items():
+        if info["foreign_key"]:
+            ref_table = info["foreign_key"]["table"]
+            ref_col = info["foreign_key"]["column"]
+
+            if ref_table in existing_data and existing_data[ref_table]:
+                values = [row[ref_col] for row in existing_data[ref_table]]
+                fk_constraints.append(f"{col} must be one of {values}")
+            else:
+                # 🔥 allow temporary FK
+                fk_constraints.append(f"{col} can be NULL or any integer (will be fixed later)")
+    fk_text = "\n".join(f"- {fk}" for fk in fk_constraints)
+    prompt = f"""
+Generate {num_rows} realistic rows for table '{table_name}'.
+
+Columns:
+{col_desc}
+
+Rules:
+- Generate realistic human-like data (names, addresses, etc.)
+- Follow SQL types strictly
+{fk_text}
+
+- Dates should be realistic (YYYY-MM-DD)
+- Emails should be valid
+- Addresses should look real
+
+DO NOT include:
+- primary keys
+- explanations
+- markdown
+- the word "json"
+
+Return ONLY valid JSON array.
+"""
+
+    response = model.generate_content(prompt)
+    text = response.text.strip()
+
+    # Clean response
+    if "```" in text:
+        text = text.split("```")[1]
+
+    if text.startswith("json"):
+        text = text[4:].strip()
+
+    start = text.find("[")
+    end = text.rfind("]") + 1
+    text = text[start:end]
+
+    try:
+        data = json.loads(text)
+    except:
+        print(f"⚠️ Failed parsing {table_name}")
+        print(text)
+        data = []
 
     return data
+
+
+def edit_table_with_llm(table_name, rows, instruction):
+    import json
+
+    prompt = f"""
+You are given a table in JSON.
+
+Table: {table_name}
+
+Data:
+{rows}
+
+Instruction:
+{instruction}
+
+Task:
+- You MUST include primary key column in every row
+- Do NOT remove or change primary key values
+- Return FULL row structure
+- Modify ONLY what is asked
+- DO NOT change other fields
+- DO NOT regenerate full table
+- Keep all existing values unless modification is required
+
+Return ONLY updated JSON array.
+No explanation.
+"""
+
+    response = model.generate_content(prompt)
+    text = response.text.strip()
+
+    # clean response
+    if "```" in text:
+        text = text.split("```")[1]
+
+    if text.startswith("json"):
+        text = text[4:].strip()
+
+    start = text.find("[")
+    end = text.rfind("]") + 1
+    text = text[start:end]
+
+    try:
+        return json.loads(text)
+    except:
+        print("⚠️ Edit parsing failed")
+        print(text)
+        return rows  # fallback
+    

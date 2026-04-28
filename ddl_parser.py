@@ -143,6 +143,7 @@ def resolve_table_order(schema):
                 progress = True
 
         if not progress:
-            raise Exception("Circular dependency detected!")
+            print("⚠️ Circular dependency detected — using fallback order")
+            return list(schema.keys())
 
     return order
